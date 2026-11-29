@@ -1,0 +1,5 @@
+memory_mb,average_duration_ms,estimated_compute_cost_per_million_usd
+128,2084.0466,4.3785
+256,178.5450,0.7518
+512,65.4933,0.5628
+1024,50.9583,0.8736

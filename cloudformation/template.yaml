@@ -1,0 +1,148 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Serverless DynamoDB API performance workshop (authenticated sandbox API).
+Parameters:
+  LambdaMemory:
+    Type: Number
+    Default: 128
+    AllowedValues: [128, 256, 512, 1024]
+Resources:
+  LabTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: lambda-apigateway
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+  FunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/LambdaFunctionOverHttps
+      RetentionInDays: 7
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LabTableAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Scan]
+                Resource: !GetAtt LabTable.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/LambdaFunctionOverHttps:log-stream:*'
+  LabFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: FunctionLogs
+    Properties:
+      FunctionName: LambdaFunctionOverHttps
+      Runtime: python3.13
+      Handler: index.lambda_handler
+      Role: !GetAtt ExecutionRole.Arn
+      MemorySize: !Ref LambdaMemory
+      Timeout: 30
+      Architectures: [x86_64]
+      Code:
+        ZipFile: |
+          from __future__ import print_function
+          import boto3
+          import json
+
+          print('Loading function')
+
+
+          def lambda_handler(event, context):
+              '''Provide an event that contains the following keys:
+
+                - operation: one of the operations in the operations dict below
+                - tableName: required for operations that interact with DynamoDB
+                - payload: a parameter to pass to the operation being performed
+              '''
+              #print("Received event: " + json.dumps(event, indent=2))
+
+              operation = event['operation']
+
+              if 'tableName' in event:
+                  dynamo = boto3.resource('dynamodb').Table(event['tableName'])
+
+              operations = {
+                  'create': lambda x: dynamo.put_item(**x),
+                  'read': lambda x: dynamo.get_item(**x),
+                  'update': lambda x: dynamo.update_item(**x),
+                  'delete': lambda x: dynamo.delete_item(**x),
+                  'list': lambda x: dynamo.scan(**x),
+                  'echo': lambda x: x,
+                  'ping': lambda x: 'pong'
+              }
+
+              if operation in operations:
+                  return operations[operation](event.get('payload'))
+              else:
+                  raise ValueError('Unrecognized operation "{}"'.format(operation))
+  RestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: DynamoDBOperations
+      EndpointConfiguration:
+        Types: [REGIONAL]
+  ApiResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref RestApi
+      ParentId: !GetAtt RestApi.RootResourceId
+      PathPart: DynamoDBManager
+  PostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref RestApi
+      ResourceId: !Ref ApiResource
+      HttpMethod: POST
+      AuthorizationType: AWS_IAM
+      Integration:
+        Type: AWS
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${LabFunction.Arn}/invocations'
+        PassthroughBehavior: WHEN_NO_TEMPLATES
+        IntegrationResponses:
+          - StatusCode: '200'
+            SelectionPattern: ''
+          - StatusCode: '500'
+            SelectionPattern: '(?s).+'
+      MethodResponses:
+        - StatusCode: '200'
+        - StatusCode: '500'
+  InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref LabFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/Prod/POST/DynamoDBManager'
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn: [PostMethod, InvokePermission]
+    Properties:
+      RestApiId: !Ref RestApi
+      StageName: Prod
+Outputs:
+  InvokeUrl:
+    Value: !Sub 'https://${RestApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/Prod/DynamoDBManager'
+  LambdaArn:
+    Value: !GetAtt LabFunction.Arn
+  TableName:
+    Value: !Ref LabTable
+  InvokeResourceArn:
+    Description: Grant execute-api:Invoke on this ARN to the test identity.
+    Value: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${RestApi}/Prod/POST/DynamoDBManager'
